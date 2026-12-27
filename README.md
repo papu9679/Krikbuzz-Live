@@ -1,10 +1,47 @@
 # Krikbuzz Live
 
-A simulated Australia–India T20 at Wankhede Stadium. The `demo` match begins mid-chase on a new database, then bowls a delivery every 2.5 seconds. After each result the next game starts on the next tick. All scores and fixtures are fictional. The four opening fan messages are marked Demo.
+[Live match](https://krikbuzz-live-kappa-orcin.vercel.app/) · [API health](https://krikbuzz-live-kappa-orcin.vercel.app/api/health) · [Architecture and data model](ARCHITECTURE.md) · [API contract](#contract) · [Tests](#tests)
+
+Follow a simulated Australia–India T20 at Wankhede Stadium, predict the next over and ask who leads the scoring. The React client receives ball-by-ball updates over WebSockets. A Node.js and Express server stores each delivery in MongoDB.
+
+The match ID is always `demo`. A new database starts mid-chase. The simulator targets one delivery every 2.5 seconds and starts another game after each result. All scores and fixtures are fictional. The four opening chat messages are marked Demo.
+
+## Test logins and quick review
+
+| Access | How to test |
+| --- | --- |
+| Spectator | Open the [live match](https://krikbuzz-live-kappa-orcin.vercel.app/) in a private window. No account is required. Check the scorecard, read the chat and ask “Who is the top scorer?” Then try “Who will win tomorrow?” to see the refusal. |
+| Fan | Choose **Sign up**. Enter a name, a unique test email and a new password (6 or more characters, up to 72 bytes). Signup signs you in immediately. Use **Log in** with the same email and password on a second device. Each reviewer gets a separate prediction history. |
+| Admin (local only for testing) | Follow the local setup below. With `backend/.env` pointing to your local database, sign up locally as `fan@example.com`. Run `npm run admin --prefix backend -- fan@example.com` from the repository root. The API reloads the role on each authenticated request. No shared admin password is published. |
+
+On the match page, choose a runs range and select **Lock prediction** before the next over starts. Check [My Predictions](https://krikbuzz-live-kappa-orcin.vercel.app/predictions) and the [leaderboard](https://krikbuzz-live-kappa-orcin.vercel.app/leaderboard) once that over ends. To test replay, disconnect for ten seconds with the match open, then reconnect and check the intervening deliveries.
+
+## Feature status
+
+| Area | What works and where the limits are |
+| --- | --- |
+| M1 · Auth | Signup, login and server-side fan/admin checks. The contract test verifies that a fan cannot simulate a delivery. |
+| M2–M3 · Live match | Score snapshots, legal-ball counting, ordered HTTP and WebSocket replay, and a looping simulator. Hosting quotas can pause the unattended worker. See [free limits](#what-happens-at-the-free-limits). |
+| M4 · Predictions | One pick per fan per over, first-delivery locking, automatic scoring and a live cumulative leaderboard. |
+| M5 · Fan chat | Live messages, five attempts per rolling ten seconds, local screening and optional Gemini moderation. Blocked messages return HTTP 422. |
+| M6 · Commentary and Q&A | Gemini selects approved phrases and fact keys. Local alternatives keep the match usable during provider failures. Production logs have shown HTTP 429 responses from Gemini. |
+| M7 · Client | Responsive scorecard, connection and error states, keyboard controls and labelled dialogs. See the offline test below. |
+| G1–G2 · Scaling and highlights | Vercel uses MongoDB change streams. Redis pub/sub is an optional self-hosted configuration. Each completed innings has three highlights. |
+| Extras | Offline scorecard after a connected visit, voice input on supported browsers and opt-in wicket alerts while the app is open. Background Web Push with the app closed is not implemented. |
+
+## AI usage log
+
+| Stage | Tool and contribution | How to inspect the result |
+| --- | --- | --- |
+| Development | OpenAI Codex assisted with the React client, Express API, simulator, WebSocket replay, tests, deployment fixes and documentation. | [Backend tests](backend/test), [offline test](frontend/test/offline.test.mjs) and [deployment check](backend/scripts/check-deployment.js) |
+| Visual design | An image generation tool produced the stadium background. | [Prompt and asset](ARTWORK.md) |
+| Match runtime | Gemini can choose a commentary line, select a stored fact for Q&A, flag abusive chat and rank three innings highlights. Server code calculates the score and prediction points. | [Prompts, validation and fallbacks](backend/src/services/ai.service.js) and [guardrail tests](backend/test/cricket.test.js) |
+
+With Gemini enabled, the backend can send delivery facts, questions and chat text to the provider. Leave `GEMINI_API_KEY` empty to run locally without model calls. After a provider rate limit, the affected client waits 60 seconds before trying again. Local moderation and question matching cover fewer phrasings.
 
 ## Run locally
 
-Use Node 22.13+ (tested on Node 26), npm and a running MongoDB on 127.0.0.1 port 27017. On a fresh checkout copy `backend/.env.example` to `backend/.env` first. The example database is `krikbuzz`. No Assessly database or secrets are needed.
+Use Node 22.13+ (tested on Node 22 and 26), npm and a running MongoDB on 127.0.0.1 port 27017. From the repository root, copy [backend/.env.example](backend/.env.example) to `backend/.env` on a fresh checkout. The example database is `krikbuzz`. Keep existing settings if the file already exists.
 
 ```sh
 npm ci --prefix backend
@@ -15,7 +52,6 @@ npm start --prefix backend
 
 Open [the match](http://localhost:3000). Express serves the compiled client and the API on one port. For hot reload, run `npm run dev --prefix backend` and `npm run dev --prefix frontend` in separate terminals instead. Visit [Vite](http://localhost:5173). Vite proxies both HTTP and WebSocket traffic.
 
-- Sign up as a fan. To promote an existing account locally, run `npm run admin --prefix backend -- fan@example.com`. Authorization loads the role from MongoDB on every protected request.
 - The bell enables browser wicket notifications while the match page is open. Background delivery with the app closed would require push subscriptions and a push sender.
 - In Ask the Match, choose a sample question or use the microphone if supported. Voice is transcribed into the editable field. Press Send to submit.
 - After one connected visit to a production build, the service worker caches the app shell. The client saves the current game's deliveries in local storage. Offline, open Scorecard to see the last saved innings. Use HTTPS or localhost. Reconnect to resume updates.
@@ -106,6 +142,8 @@ Success returns 200 or 201. Invalid input returns 400, missing login 401, forbid
 
 ## Walkthrough
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the deployment diagram, the database indexes and a worked replay example.
+
 **How does a fan reconnect?** The client starts from the current game's HTTP snapshot. It sends its last applied sequence number on reconnect. The hub attaches a buffer before querying the latest persisted sequence. It reads ordered pages through that watermark, drains buffered events while skipping duplicate numbers and switches to live delivery without yielding between those steps. The `ready` event marks catch-up. Chat, leaderboard and commentary patches have separate types. The client refreshes fan panels on reconnect. Heartbeats and a slow-consumer limit close stalled connections so clients can resume. The server persists a ball before broadcasting it.
 
 **How do answers stay grounded?** Server code derives a catalog of complete answers from the latest stored scorecard. Gemini can select a fact key or refuse. The model's free-form output never becomes an answer. Unsupported keys are rejected. The answer includes the delivery number used. For example, try “Who is the top scorer?” and “Who will win tomorrow?” The latter should be refused.
@@ -128,4 +166,4 @@ npm run load --prefix backend -- https://your-deployment.example
 
 Backend contract tests use a random `krikbuzz_test_*` database on local MongoDB and remove only that database on completion. Frontend tests build the production bundle and exercise the emitted service worker with a simulated offline cache. The load script needs a running server. It opens 50 clients, checks integer continuity and compares arrival times with the server's timestamps for five live deliveries. Synchronize clocks for remote measurements. Local timing does not establish public-link latency.
 
-The project follows Assessly's separate backend and frontend layout. Start with [the simulator](backend/src/services/cricket.service.js), [WebSocket hub](backend/src/services/hub.service.js), [AI guardrails](backend/src/services/ai.service.js) or [React live client](frontend/src/services/useMatch.js). The [stadium backdrop](frontend/public/stadium.png) was created with [this prompt](ARTWORK.md).
+For a focused code review, start with the [simulator](backend/src/services/cricket.service.js), [WebSocket hub](backend/src/services/hub.service.js), [AI guardrails](backend/src/services/ai.service.js) or [React live client](frontend/src/services/useMatch.js).
