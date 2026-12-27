@@ -1,10 +1,11 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import { createClient } from 'redis';
-import { Ball } from '../models/match.model.js';
+import { history } from './history.service.js';
+import { sharedFeed } from './stream.service.js';
 import { latest, present, sequence } from './match.service.js';
 
 const channel = 'krikbuzz:demo';
-export async function hub(server, redisUrl, replica) {
+export async function hub(server, redisUrl, replica, sharedMatch = null) {
 	const wss = new WebSocketServer({
 		server,
 		path: '/ws',
@@ -15,6 +16,7 @@ export async function hub(server, redisUrl, replica) {
 		const raw = JSON.stringify(event);
 		for (const socket of wss.clients) socket.receive?.(event, raw);
 	}
+	const feed = sharedMatch && sharedFeed(wss, broadcast, sharedMatch);
 	let redis;
 	if (redisUrl) {
 		redis = createClient({ url: redisUrl });
@@ -73,26 +75,15 @@ export async function hub(server, redisUrl, replica) {
 			// Subscribe before reading the high watermark. No await between drain and live.
 			socket.receive = (event, raw) =>
 				pending ? pending.push([event, raw]) : send(event, raw);
+			if (feed) await feed.subscribe(socket);
 			const high = (await latest())?.seq ?? 0;
 			if (cursor > high)
 				return socket.close(1008, 'Sequence is ahead of match');
-			while (cursor < high && socket.readyState === WebSocket.OPEN) {
-				const page = await Ball.find(
-					{ matchId: 'demo', seq: { $gt: cursor, $lte: high } },
-					{ _id: 0 },
-				)
-					.sort({ seq: 1 })
-					.limit(100)
-					.lean();
-				if (!page.length) return socket.close(1011, 'Missing history');
-				for (const b of page) {
-					while (
-						socket.bufferedAmount > 512000 &&
-						socket.readyState === WebSocket.OPEN
-					)
-						await new Promise((resolve) => setTimeout(resolve, 10));
-					send({ type: 'ball', ...present(b) });
-				}
+			for await (const b of history(cursor, high, undefined, Boolean(feed))) {
+				while (socket.bufferedAmount > 512000 && socket.readyState === WebSocket.OPEN)
+					await new Promise((resolve) => setTimeout(resolve, 10));
+				if (socket.readyState !== WebSocket.OPEN) return;
+				send({ type: 'ball', ...present(b) });
 			}
 			for (const args of pending) send(...args);
 			pending = null;
@@ -105,6 +96,7 @@ export async function hub(server, redisUrl, replica) {
 		publish,
 		close: async () => {
 			clearInterval(heartbeat);
+			await feed?.close();
 			for (const s of wss.clients) s.terminate();
 			wss.close();
 			if (redis) await redis.close();

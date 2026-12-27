@@ -5,6 +5,9 @@
   "scripts": {
     "dev": "node --watch server.js",
     "start": "node server.js",
+    "worker": "node worker.js",
+    "test:cloud": "node --test test/cloud.test.js",
+    "check:deployment": "node scripts/check-deployment.js",
     "test": "node --test",
     "load": "node scripts/load.js",
     "admin": "node scripts/admin.js"

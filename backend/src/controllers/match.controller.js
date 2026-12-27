@@ -1,4 +1,5 @@
-import { Ball, Prediction } from '../models/match.model.js';
+import { Prediction } from '../models/match.model.js';
+import { history } from '../services/history.service.js';
 import { ask } from '../services/ai.service.js';
 import { teams } from '../services/cricket.service.js';
 import {
@@ -33,15 +34,12 @@ export async function matches(req, res) {
 }
 export async function balls(req, res) {
 	const since = sequence(req.query.since);
-	const filter = { matchId, seq: { $gt: since } };
-	if (req.query.game) filter.game = sequence(req.query.game);
+	const game = sequence(req.query.game);
+	const high = (await latest())?.seq ?? 0;
 	// Keep long replay responses bounded in server memory.
 	res.type('json').write('{"balls":[');
 	let comma = '';
-	for await (const b of Ball.find(filter, { _id: 0 })
-		.sort({ seq: 1 })
-		.lean()
-		.cursor()) {
+	for await (const b of history(since, high, game, req.app.locals.shared)) {
 		if (res.destroyed) break;
 		if (!res.write(comma + JSON.stringify(present(b)))) {
 			await new Promise((resolve) => {

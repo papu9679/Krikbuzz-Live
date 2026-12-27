@@ -1,0 +1,26 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "fluid": true,
+  "installCommand": "npm ci --prefix backend --omit=dev && npm ci --prefix frontend --include=dev",
+  "buildCommand": "npm run build --prefix frontend",
+  "outputDirectory": "frontend/dist",
+  "regions": ["bom1"],
+  "functions": {
+    "api/server.js": { "maxDuration": 300 }
+  },
+  "rewrites": [
+    { "source": "/ws", "destination": "/api/server" },
+    { "source": "/api/:path*", "destination": "/api/server?__route=:path*" },
+    { "source": "/leaderboard", "destination": "/index.html" },
+    { "source": "/predictions", "destination": "/index.html" }
+  ],
+  "daemons": {
+    "simulator": {
+      "root": "backend/",
+      "entrypoint": "Dockerfile",
+      "instances": { "bom1": 1 },
+      "resources": { "requests": { "memory": "1Gi" } }
+    }
+  }
+}

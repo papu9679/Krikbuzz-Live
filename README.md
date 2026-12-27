@@ -4,7 +4,7 @@ A simulated Australia–India T20 at Wankhede Stadium. The `demo` match begins m
 
 ## Run locally
 
-Use Node 22.13+ (tested on Node 26), npm and a running MongoDB on 127.0.0.1 port 27017. The default database is `krikbuzz`. No Assessly database or secrets are needed.
+Use Node 22.13+ (tested on Node 26), npm and a running MongoDB on 127.0.0.1 port 27017. On a fresh checkout copy `backend/.env.example` to `backend/.env` first. The example database is `krikbuzz`. No Assessly database or secrets are needed.
 
 ```sh
 npm ci --prefix backend
@@ -36,7 +36,39 @@ Copy [backend/.env.example](backend/.env.example) to `backend/.env` on a fresh c
 | REDIS_URL | Optional Redis connection for cross-instance broadcasts |
 | UPSTREAM_URL | Replicas only. Internal HTTP origin of the primary, without a trailing slash. |
 
-### Deployment
+## Deploy one Vercel Hobby project
+
+Use the **repository root** as the Vercel Root Directory. The [deployment configuration](vercel.json) builds the Vite app, sends HTTP and WebSocket traffic to [one Node function](api/server.js), and runs the [simulator](backend/worker.js) in one 1 GiB daemon. All three run on Vercel. MongoDB Atlas supplies persistent storage and event distribution. Gemini is optional for local fallbacks and required for model-backed features.
+
+1. Create a dedicated MongoDB Atlas database on a free replica-set cluster. Use a database user with read/write and change-stream access to this database. Configure Atlas network access for your deployment using [Atlas network access guidance](https://www.mongodb.com/docs/atlas/security/ip-access-list/). Choose a region near Mumbai, or change both `bom1` settings in `vercel.json` together. Include the database name in the URI. A desktop localhost URI cannot work here.
+2. Import the repository in Vercel as a single project. Select **Other** as the framework preset, leave the build, install and output settings to `vercel.json`, and enable Fluid compute. Keep both `backend/` and `frontend/` inside the build context.
+3. Set the environment variables below in the Vercel project. Use a separate database and JWT secret if enabling previews. Never point a preview, local simulator or a second project at the production database.
+4. Deploy to **Production**. Check the Daemons panel for one running `simulator` instance and look for the simulator startup message in Logs. Give evaluators a production domain they can access without Vercel authentication.
+5. From a checkout with the backend dependencies installed, run the two checks below against that domain. Verify a signed-in prediction locks at the first delivery, check a blocked chat returns 422, and verify Gemini usage in your own provider console.
+
+| Vercel environment variable | Value |
+| --- | --- |
+| `MONGODB_URI` | Required. Atlas connection string such as `mongodb+srv://USER:PASSWORD@HOST/krikbuzz` |
+| `JWT_SECRET_KEY` | Required. Generate a new random value of at least 32 characters, for example with `node -p "require('node:crypto').randomBytes(48).toString('hex')"` |
+| `GEMINI_API_KEY` | Dedicated provider key for commentary, questions, moderation and summaries. Omit for local fallbacks. Check the provider's own quotas and billing settings first. |
+| `GEMINI_MODEL` | Optional model name supported by your Gemini account |
+
+Leave `PORT`, `VITE_API_URL`, `FRONTEND_BASE_URL`, `TRUST_PROXY_HOPS`, `UPSTREAM_URL` and `REDIS_URL` unset in Vercel. The client derives HTTPS and WSS endpoints from its origin. Keep credentials out of the repository and browser bundle.
+
+```sh
+npm run check:deployment --prefix backend -- https://your-project.vercel.app
+npm run load --prefix backend -- https://your-project.vercel.app
+```
+
+### What happens at the free limits?
+
+The [Hobby daemon limits](https://vercel.com/docs/daemons/limits) are shared across the team. At 1 GiB, 420 GB-hours covers about 17.5 days of continuous operation per month, less if the 5 active CPU-hour quota runs out first. Vercel stops daemons until the monthly reset when either quota is reached. Deploy near your evaluation window and check the remaining quota beforehand. You can stop or start the daemon in the dashboard to conserve hours. [Daemons](https://vercel.com/docs/daemons) are in public beta and do not start in previews.
+
+Without a daemon, a match read advances an overdue delivery and each active WebSocket instance runs a standby clock at 2.7 seconds. A transaction checks the last delivery again before writing, so overlapping instances cannot each emit a ball for the same interval. During this fallback, an unwatched match pauses between requests and resumes on demand. There is no guarantee of continuous unattended playback for an entire month on Hobby. Function usage, Atlas storage and provider quotas are separate limits.
+
+[WebSockets on Vercel](https://vercel.com/docs/functions/websockets) close at the [Function duration limit](https://vercel.com/docs/functions/limitations), currently 300 seconds on Hobby. Clients reconnect with their last applied sequence. Each active Function shares one database change stream across its sockets. Database transactions serialize simulation and prediction writes and commit scoring together with the delivery. The rolling chat window is atomic across Functions. Completed games are compressed into MongoDB archives with indexed sequence ranges and remain replayable. Monitor database usage as history grows.
+
+### Alternative self-hosted deployment
 
 Use an always-on Node web service supporting WebSocket upgrades at `/ws`. Deploy from the repository root with a persistent MongoDB database. Set `NODE_ENV=production` for runtime, configure a stable JWT secret and run the four install/build/start commands above. Include frontend dev dependencies during build, e.g. `npm ci --prefix frontend --include=dev`. Set the health check to `/api/health`. Confirm the public WebSocket endpoint uses WSS. A sleeping service pauses the simulator.
 
@@ -68,7 +100,7 @@ Success returns 200 or 201. Invalid input returns 400, missing login 401, forbid
 ### Scoring and prediction rules
 
 - Innings and overs are one-based. The display labels the first legal ball of over 8 as 7.1. Use `last.market` for the next available prediction including game, innings and over. Submit a bucket of `0-5`, `6-10` or `11+`.
-- A single writer serializes simulation and prediction writes. The first delivery of an over locks it, including an illegal delivery. MongoDB enforces one pick per match, game, innings, over and user. Scoring awards 10 for an exact match, 3 for an adjacent range and 0 otherwise. A partial final over is settled. Unplayed future overs are void. Startup retries interrupted scoring.
+- A MongoDB transaction on Vercel or a single writer locally serializes simulation and prediction writes. The first delivery of an over locks it, including an illegal delivery. MongoDB enforces one pick per match, game, innings, over and user. Scoring awards 10 for an exact match, 3 for an adjacent range and 0 otherwise. A partial final over is settled. Unplayed future overs are void. Standalone startup retries interrupted scoring.
 - Total runs include extras. Wides and no-balls add one without advancing the over. Run rate uses six times total runs divided by legal balls. The simplified simulator models bowled dismissals, free hits, strike changes, a 20-over limit, all out, successful chases and ties. It omits byes, run-outs and runs off the bat on illegal deliveries.
 - Each ball stores the scorecard after that delivery, including batter and bowler figures. The second innings keeps a snapshot of the first. The sequence counter is independent of game boundaries and resumes from the latest persisted ball.
 
@@ -80,9 +112,11 @@ Success returns 200 or 201. Invalid input returns 400, missing login 401, forbid
 
 Every delivery immediately includes a local line. When configured, Gemini asynchronously selects wording from phrases valid for that delivery. Only an exact approved line is stored and broadcast as a commentary patch. The same constraint limits an innings recap to three distinct stored facts. Chat uses local abuse filters followed by Gemini classification. Without a key or during provider failures the app uses deterministic commentary, supported question patterns, three local highlights and local moderation. These fallbacks have limited language coverage and can miss nuanced abuse. A dedicated model needs capacity for about 24 commentary requests per minute plus questions, moderation and summaries. With a key, chat text and match questions are sent to Gemini.
 
-**What breaks first at 100,000 fans?** Socket memory, outbound bandwidth and reconnect bursts are the first things to measure. At 3 KB per event, one delivery to 100,000 fans is roughly 300 MB before overhead. At 2.5 seconds per ball that's about 120 MB/s on average, with a much higher burst to meet one second. Use more WebSocket replicas, compact deltas, periodic snapshots, a shared replay cache and jittered reconnects. Keep ordered writes per match, move scoring and leaderboards off the hot path, use distributed rate limiting and queue AI work with bounded concurrency. MongoDB currently retains every snapshot indefinitely. Archive old games with indexed replay before sustained production use.
+**What breaks first at 100,000 fans?** Socket memory, outbound bandwidth and reconnect bursts are the first things to measure. At 3 KB per event, one delivery to 100,000 fans is roughly 300 MB before overhead. At 2.5 seconds per ball that's about 120 MB/s on average, with a much higher burst to meet one second. Use more WebSocket replicas, compact deltas, periodic snapshots, a shared replay cache and jittered reconnects. Keep ordered writes per match, move scoring and leaderboards off the hot path, and queue AI work with bounded concurrency. A single match clock document also becomes a write bottleneck during prediction bursts.
 
 ## Tests
+
+To include the Vercel integration suite, set `MONGOD_BIN` to the path of a local `mongod` executable before running backend tests. With that variable unset the cloud suite is skipped. It starts a temporary isolated replica set, two hubs and a separate worker, tests archive replay, runs 50 clients and removes its temporary database. No Atlas or Gemini credentials are used.
 
 ```sh
 npm test --prefix backend

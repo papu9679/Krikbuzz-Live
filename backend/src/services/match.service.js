@@ -9,6 +9,8 @@ import {
 } from './cricket.service.js';
 import { localLine, commentary, highlights, blocked } from './ai.service.js';
 import { fail } from '../middlewares/verify.middleware.js';
+import { serialized, takeChatSlot } from './cloud.service.js';
+import { archiveCompleted } from './history.service.js';
 
 const matchId = 'demo';
 const ignoreError = (error) => console.error(error.message);
@@ -64,15 +66,15 @@ async function settle(b) {
 	return result.modifiedCount;
 }
 
-// One primary owns the clock and orders prediction writes against deliveries.
-export function engine(publish, ai) {
+export function engine(publish, ai, shared = false) {
 	let tail = Promise.resolve();
 	function ordered(fn) {
+		if (shared) return serialized(fn);
 		const operation = tail.then(fn);
 		tail = operation.catch(() => {});
 		return operation;
 	}
-	async function setup(seed = true) {
+	async function initialize(seed) {
 		if (!(await latest()) && seed) {
 			// Deterministic opening history so a fresh demo starts mid-chase.
 			let n = 42,
@@ -105,6 +107,11 @@ export function engine(publish, ai) {
 				})),
 			);
 		}
+	}
+	async function setup(seed = true) {
+		if (!(await latest())) await ordered(() => initialize(seed));
+		// Shared mode commits scoring and deliveries in the same transaction.
+		if (shared) return;
 		// An interrupted settlement is idempotent, including on standalone MongoDB.
 		for (const p of await Prediction.find({
 			matchId,
@@ -135,19 +142,20 @@ export function engine(publish, ai) {
 		if (b.endInnings) patch.highlights = await highlights(ai, b);
 		if (!Object.keys(patch).length) return;
 		await Ball.updateOne({ matchId, seq: b.seq }, { $set: patch });
-		publish({ type: 'commentary', seq: b.seq, ...patch });
+		if (!shared) publish({ type: 'commentary', seq: b.seq, ...patch });
 	}
-	function tick(outcome) {
-		return ordered(async () => {
-			const b = deliver(await latest(), outcome);
+	async function tick(outcome, interval = 0) {
+		const { b, changed, skipped } = await ordered(async () => {
+			const last = await latest();
+			if (last && interval && Date.now() - last.at.getTime() < interval)
+				return { b: last, skipped: true };
+			const b = deliver(last, outcome);
 			b.commentary = localLine(b);
 			if (b.endInnings) b.highlights = await highlights(null, b);
 			await Ball.create(b);
-			const value = present(b);
-			publish({ type: 'ball', ...value });
-			if (ai) annotate(b).catch(ignoreError);
+			let changed = 0;
 			if (b.endOver) {
-				let changed = await settle(b);
+				changed = await settle(b);
 				if (b.endInnings) {
 					const voided = await Prediction.updateMany(
 						{ ...scope(b), over: { $gt: b.over }, points: { $exists: false } },
@@ -155,11 +163,23 @@ export function engine(publish, ai) {
 					);
 					changed += voided.modifiedCount;
 				}
-				if (changed)
-					publish({ type: 'leaderboard', leaderboard: await leaderboard() });
 			}
-			return value;
+			return { b, changed };
 		});
+		const value = present(b);
+		if (skipped) return value;
+		// Publish and call providers only after commit. Transaction retries must
+		// never send duplicate events or incur extra model requests.
+		if (!shared) publish({ type: 'ball', ...value });
+		if (ai) annotate(b).catch(ignoreError);
+		if (!shared && changed) publish({ type: 'leaderboard', leaderboard: await leaderboard() });
+		if (shared && b.endGame) archiveCompleted(b.game - 1).catch(ignoreError);
+		return value;
+	}
+	async function advance(interval) {
+		const last = await latest();
+		if (last && Date.now() - last.at.getTime() < interval) return last;
+		return tick(undefined, interval);
 	}
 	function predict(user, { game, innings, over, bucket }) {
 		return ordered(async () => {
@@ -187,7 +207,7 @@ export function engine(publish, ai) {
 		});
 	}
 	const attempts = new Map();
-	async function chat(user, text) {
+	function localSlot(user) {
 		const now = Date.now();
 		for (const [id, times] of attempts)
 			if (times.at(-1) <= now - 10000) attempts.delete(id);
@@ -195,6 +215,10 @@ export function engine(publish, ai) {
 		if (times.length >= 5)
 			fail(429, 'Five messages per 10 seconds. Try again shortly.');
 		attempts.set(user.id, [...times, now]);
+	}
+	async function chat(user, text) {
+		if (shared) await takeChatSlot(user.id);
+		else localSlot(user);
 		if (await blocked(ai, text)) fail(422, 'Please keep the chat friendly.');
 		const message = await Chat.create({
 			matchId,
@@ -203,8 +227,8 @@ export function engine(publish, ai) {
 			text,
 			at: new Date(),
 		});
-		publish({ type: 'chat', message });
+		if (!shared) publish({ type: 'chat', message });
 		return message;
 	}
-	return { tick, predict, chat, setup };
+	return { tick, advance, predict, chat, setup };
 }
