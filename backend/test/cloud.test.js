@@ -60,8 +60,8 @@ async function listen(server) {
 	return 'http://127.0.0.1:' + server.address().port;
 }
 
-async function watch(base, since, path = '/ws') {
-	const socket = new WebSocket(base.replace('http:', 'ws:') + path + '?matchId=demo&since=' + since);
+async function watch(base, since) {
+	const socket = new WebSocket(base.replace('http:', 'ws:') + '/ws?matchId=demo&since=' + since);
 	const events = [];
 	socket.on('message', raw => events.push(JSON.parse(raw)));
 	async function until(predicate) {
@@ -88,7 +88,7 @@ test('Vercel adapter, worker, two hubs, shared limits and archive replay', {
 	process.env.MONGODB_URI = await replica(cleanup);
 	process.env.JWT_SECRET_KEY = randomBytes(32).toString('hex');
 	delete process.env.GEMINI_API_KEY;
-	const { default: server } = await import('../../api/server.js');
+	const { default: server } = await import('../vercel.js');
 	const a = await listen(server);
 	const instance = await createApp({ secret: process.env.JWT_SECRET_KEY, shared: true });
 	const b = await listen(instance.server);
@@ -98,11 +98,11 @@ test('Vercel adapter, worker, two hubs, shared limits and archive replay', {
 		await instance.close();
 		await new Promise(resolve => server.close(resolve));
 	});
-	assert.deepEqual(await (await fetch(a + '/api/server?__route=health')).json(), { status: 'ok' });
-	const url = a + '/api/server?__route=matches%2Fdemo%2Fballs&since=';
+	assert.deepEqual(await (await fetch(a + '/api/health')).json(), { status: 'ok' });
+	const url = a + '/api/matches/demo/balls?since=';
 	const initial = await latest();
 	const [left, right] = await Promise.all([
-		watch(a, initial.seq, '/api/server'), watch(b, initial.seq),
+		watch(a, initial.seq), watch(b, initial.seq),
 	]);
 	sockets.push(left.socket, right.socket);
 	const idle = await left.until(e => e.type === 'ball');

@@ -1,19 +1,26 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "framework": null,
-  "fluid": true,
-  "installCommand": "npm ci --prefix backend --omit=dev && npm ci --prefix frontend --include=dev",
-  "buildCommand": "npm run build --prefix frontend",
-  "outputDirectory": "frontend/dist",
   "regions": ["bom1"],
-  "functions": {
-    "api/server.js": { "maxDuration": 300 }
+  "services": {
+    "backend": {
+      "root": "backend",
+      "runtime": "node",
+      "entrypoint": "vercel.js",
+      "functions": { "vercel.js": { "maxDuration": 300 } }
+    },
+    "frontend": {
+      "root": "frontend",
+      "framework": "vite",
+      "rewrites": [
+        { "source": "/leaderboard", "destination": "/index.html" },
+        { "source": "/predictions", "destination": "/index.html" }
+      ]
+    }
   },
   "rewrites": [
-    { "source": "/ws", "destination": "/api/server" },
-    { "source": "/api/:path*", "destination": "/api/server?__route=:path*" },
-    { "source": "/leaderboard", "destination": "/index.html" },
-    { "source": "/predictions", "destination": "/index.html" }
+    { "source": "/ws", "destination": { "service": "backend" } },
+    { "source": "/api/(.*)", "destination": { "service": "backend" } },
+    { "source": "/(.*)", "destination": { "service": "frontend" } }
   ],
   "daemons": {
     "simulator": {
