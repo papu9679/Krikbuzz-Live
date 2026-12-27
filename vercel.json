@@ -6,6 +6,7 @@
       "root": "backend",
       "runtime": "node",
       "entrypoint": "vercel.js",
+      "installCommand": "npm ci --omit=dev --no-fund --no-audit",
       "functions": { "vercel.js": { "maxDuration": 300 } }
     },
     "frontend": {
